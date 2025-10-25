@@ -1,111 +1,167 @@
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::fs::{OpenOptions};
-use std::io::{self, BufRead, BufReader, Seek, Write};
+use std::io::{self, BufRead, BufReader, Write};
+
+/*
+TODOs:
+// TODO: add some basic behavior validation
+// TODO: add benchmarks
+// TODO: support deletion of keys
+// TODO: implement WAL for crash recovery
+// TODO: implement compaction and merging of SSTables
+*/
 
 struct KVStore {
-    // TODO: eventually support compaction and segmentation
+    // Base directory for storing SSTables
     path: String,
-    // In-memory index for faster reads, we store the key and offset
-    memtable: HashMap<String, usize>
+    // Sorted in-memory write buffer
+    // BTreeMap keeps keys sorted, which allows us to write them to disk in sorted order when flushing
+    //
+    // Amortized this should be O(log n) for inserts and lookups, this is worse than if we use a simple
+    // HashMap which would have faster lookups, but we need sorted order for flushing to disk efficiently
+    // Depends where we want the overhead: on writes (BTreeMap is log(n)) or on flush (HashMap is nlog(n) to sort on flush)
+    //
+    // It is possible to lose the data in this buffer if the process crashes, and we will likely need a WAL to
+    // ensure durability, but ignoring that for now.
+    // TODO: implement WAL for crash recovery
+    memtable: BTreeMap<String, String>,
+    // List of SSTable files in order from newest to oldest
+    // Format: sstable_<sequence_number>.db
+    sstables: Vec<String>,
+    // Next sequence number for SSTable naming
+    next_sequence: u64,
 }
 
 impl KVStore {
     fn new(path: &str) -> io::Result<Self> {
+        // TODO: Scan directory for existing SSTables and rebuild metadata
         Ok(KVStore {
             path: path.to_string(),
-            memtable: Self::build_memtable(path)?,
+            memtable: BTreeMap::new(),
+            sstables: Vec::new(),
+            next_sequence: 0,
         })
     }
 
-    fn build_memtable(path: &str) -> io::Result<HashMap<String, usize>> {
-        let mut memtable = HashMap::new();
+    fn set(&mut self, key: &str, value: &str) -> io::Result<()> {
+        // Write to memtable
+        self.memtable.insert(key.to_string(), value.to_string());
 
-        // If file doesn't exist yet, start with empty memtable
-        let file = match OpenOptions::new().read(true).open(path) {
-            Ok(f) => f,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(memtable),
-            Err(e) => return Err(e), // Fail on any other error
-        };
-
-        let mut reader = BufReader::new(file);
-        let mut offset = 0usize;
-        let mut line = String::new();
-
-        loop {
-            line.clear();
-            let bytes_read = reader.read_line(&mut line)?;
-
-            if bytes_read == 0 {
-                break; // EOF
-            }
-
-            if let Some((key, _)) = line.trim_end().split_once(',') {
-                memtable.insert(key.to_string(), offset);
-            }
-
-            offset += bytes_read;
+        // Flush to SSTable if memtable reaches threshold
+        //
+        // TODO: make this async/background to not block writes, forgoing bc im being lazy
+        // at the moment. Once we "close" a memtable we should immediately start writing to a new
+        // one while flushing the old one in a separate thread.
+        if self.memtable.len() >= 10 {
+            self.flush()?;
         }
 
-        Ok(memtable)
-    }
-
-    fn set(&mut self, key: &str, value: &str) -> io::Result<()> {
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)?;
-
-        // Update memtable with the offset of the new entry
-        let offset = file.seek(io::SeekFrom::End(0))? as usize;
-        self.memtable.insert(key.to_string(), offset);
-
-        writeln!(file, "{},{}", key, value)?;
         Ok(())
     }
 
     fn get(&self, key: &str) -> io::Result<Option<String>> {
-        let result = None;
-        // Read memtable to get the offset of the key if it exists
-        if let Some(&offset) = self.memtable.get(key) {
-            let mut file = OpenOptions::new().read(true).open(&self.path)?;
-            file.seek(io::SeekFrom::Start(offset as u64))?;
-            let mut reader = BufReader::new(file);
-            let mut line = String::new();
-            reader.read_line(&mut line)?;
-            if let Some((_, v)) = line.trim_end().split_once(',') {
-                return Ok(Some(v.to_string()));
+        // First check memtable
+        if let Some(value) = self.memtable.get(key) {
+            return Ok(Some(value.clone()));
+        }
+
+        // Then check SSTables from newest to oldest. This part can be slow. There are ways to optimize
+        // this like using Bloom filters or maintaining in-memory indexes for SS tables to do range queries.
+        // TODO: optimize this
+        for sstable_path in &self.sstables {
+            if let Some(value) = self.read_from_sstable(sstable_path, key)? {
+                return Ok(Some(value));
             }
         }
 
-        Ok(result)
+        Ok(None)
+    }
+
+    fn read_from_sstable(&self, sstable_path: &str, key: &str) -> io::Result<Option<String>> {
+        let file = OpenOptions::new().read(true).open(sstable_path)?;
+        let reader = BufReader::new(file);
+
+        // Linear scan through SSTable
+        // TODO: Use binary search or index for faster lookups since we have sorted keys in each
+        // SS table
+        for line in reader.lines() {
+            let line = line?;
+            if let Some((k, v)) = line.split_once(',') {
+                if k == key {
+                    return Ok(Some(v.to_string()));
+                }
+            }
+        }
+
+        Ok(None)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if self.memtable.is_empty() {
+            return Ok(());
+        }
+
+        // Create SSTable filename with sequence number
+        let sstable_path = format!("{}/sstable_{:08}.db", self.path, self.next_sequence);
+
+        // Write memtable to SSTable in sorted order (BTreeMap iterates in sorted order)
+        let mut file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&sstable_path)?;
+
+        for (key, value) in &self.memtable {
+            writeln!(file, "{},{}", key, value)?;
+        }
+
+        // Add to front of sstables list (newest first)
+        self.sstables.insert(0, sstable_path);
+        self.next_sequence += 1;
+
+        // Clear memtable
+        self.memtable.clear();
+
+        Ok(())
     }
 }
 
 fn main() -> io::Result<()> {
-    let mut store = KVStore::new("data.log")?;
+    let mut store = KVStore::new("data")?;
 
-    // Test basic set and get
-    println!("Setting name=Alice");
-    store.set("name", "Alice")?;
-    println!("Getting name: {:?}", store.get("name")?);
+    println!("=== Testing flush functionality ===");
+    println!("Adding 15 keys to trigger flush at 10...\n");
 
-    // Test multiple keys
-    println!("\nSetting age=30, city=NYC");
-    store.set("age", "30")?;
-    store.set("city", "NYC")?;
-    println!("Getting age: {:?}", store.get("age")?);
-    println!("Getting city: {:?}", store.get("city")?);
+    // Add keys to trigger flush
+    for i in 0..15 {
+        let key = format!("key{:02}", i);
+        let value = format!("value{}", i);
+        println!("Setting {}={}", key, value);
+        store.set(&key, &value)?;
+    }
 
-    // Test updating a key
-    println!("\nUpdating name=Bob");
-    store.set("name", "Bob")?;
-    println!("Getting name (should be Bob): {:?}", store.get("name")?);
+    println!("\n=== Checking SSTable files ===");
+    println!("Number of SSTables: {}", store.sstables.len());
+    for (i, sstable) in store.sstables.iter().enumerate() {
+        println!("  SSTable {}: {}", i, sstable);
+    }
+
+    println!("\n=== Testing reads ===");
+    // Test reading from memtable (keys 10-14)
+    println!("Reading key10 (in memtable): {:?}", store.get("key10")?);
+    println!("Reading key14 (in memtable): {:?}", store.get("key14")?);
+
+    // Test reading from SSTable (keys 0-9)
+    println!("Reading key00 (in SSTable): {:?}", store.get("key00")?);
+    println!("Reading key05 (in SSTable): {:?}", store.get("key05")?);
+    println!("Reading key09 (in SSTable): {:?}", store.get("key09")?);
 
     // Test nonexistent key
-    println!("\nGetting nonexistent key: {:?}", store.get("nonexistent")?);
+    println!("Reading nonexistent (should be None): {:?}", store.get("nonexistent")?);
+
+    println!("\n=== Testing updates ===");
+    store.set("key00", "updated_value")?;
+    println!("Updated key00, reading: {:?}", store.get("key00")?);
 
     Ok(())
 }
-
-// TODO: add some basic behavior validation
-// TODO: add benchmarks
