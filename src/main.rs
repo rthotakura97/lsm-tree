@@ -1,17 +1,25 @@
+mod compaction;
+#[cfg(test)]
+mod tests;
+
 use std::collections::BTreeMap;
-use std::fs::{OpenOptions};
+use std::fs::OpenOptions;
 use std::io::{self, BufRead, BufReader, Write};
 
 /*
-TODOs:
-// TODO: add some basic behavior validation
-// TODO: add benchmarks
-// TODO: support deletion of keys
-// TODO: implement WAL for crash recovery
-// TODO: implement compaction and merging of SSTables
+Basically working LSM-tree impl. Woohoo!
+See the TODOs below to see what isn't implemented.
 */
 
-struct KVStore {
+/*
+TODOs:
+// TODO: implement WAL for crash recovery
+// TODO: remove flush and compaction from write path to not block writes
+// TODO: add benchmarks
+// TODO: support deletion of keys
+*/
+
+pub struct LSMTreeKVStore {
     // Base directory for storing SSTables
     path: String,
     // Sorted in-memory write buffer
@@ -24,18 +32,18 @@ struct KVStore {
     // It is possible to lose the data in this buffer if the process crashes, and we will likely need a WAL to
     // ensure durability, but ignoring that for now.
     // TODO: implement WAL for crash recovery
-    memtable: BTreeMap<String, String>,
+    pub memtable: BTreeMap<String, String>,
     // List of SSTable files in order from newest to oldest
     // Format: sstable_<sequence_number>.db
-    sstables: Vec<String>,
+    pub sstables: Vec<String>,
     // Next sequence number for SSTable naming
     next_sequence: u64,
 }
 
-impl KVStore {
-    fn new(path: &str) -> io::Result<Self> {
+impl LSMTreeKVStore {
+    pub fn new(path: &str) -> io::Result<Self> {
         // TODO: Scan directory for existing SSTables and rebuild metadata
-        Ok(KVStore {
+        Ok(LSMTreeKVStore {
             path: path.to_string(),
             memtable: BTreeMap::new(),
             sstables: Vec::new(),
@@ -43,15 +51,14 @@ impl KVStore {
         })
     }
 
-    fn set(&mut self, key: &str, value: &str) -> io::Result<()> {
+    pub fn set(&mut self, key: &str, value: &str) -> io::Result<()> {
         // Write to memtable
         self.memtable.insert(key.to_string(), value.to_string());
 
-        // Flush to SSTable if memtable reaches threshold
-        //
-        // TODO: make this async/background to not block writes, forgoing bc im being lazy
-        // at the moment. Once we "close" a memtable we should immediately start writing to a new
-        // one while flushing the old one in a separate thread.
+        // Potential optimization: we can return result back to caller here before
+        // flushing and compacting to reduce write latency.
+
+        // Flush to SSTable if memtable reaches threshold (and compact if needed)
         if self.memtable.len() >= 10 {
             self.flush()?;
         }
@@ -59,7 +66,7 @@ impl KVStore {
         Ok(())
     }
 
-    fn get(&self, key: &str) -> io::Result<Option<String>> {
+    pub fn get(&self, key: &str) -> io::Result<Option<String>> {
         // First check memtable
         if let Some(value) = self.memtable.get(key) {
             return Ok(Some(value.clone()));
@@ -96,6 +103,12 @@ impl KVStore {
         Ok(None)
     }
 
+    // TODO: make this async/background to not block writes, forgoing bc im being lazy
+    // at the moment. Once we "close" a memtable we should immediately start writing to a new
+    // one while flushing the old one in a separate thread.
+    //
+    // TODO: make compaction a separate background thread as well, and shouldn't be on the
+    // write path nor necesarrily tied to flushing SSTable to disk.
     fn flush(&mut self) -> io::Result<()> {
         if self.memtable.is_empty() {
             return Ok(());
@@ -122,46 +135,51 @@ impl KVStore {
         // Clear memtable
         self.memtable.clear();
 
+        // Trigger compaction and merging if we have too many SSTables. Here I chose to cap SSTables at 3, which
+        // is fine for this impl, but in practice bounding SSTables with some static limit is probably dangerous
+        // from a performance perspective because then you are forced to sacrifice some overhead/contention to force
+        // this static limit. A better approach would be to have a more dynamic compaction algorithm, though with that
+        // the risk will be an ever-increasing SSTable count taking more space on the disk.
+        // 
+        // TODO: run compaction in background thread to not block writes
+        if self.sstables.len() >= 3 {
+            self.compact()?;
+        }
+
+        Ok(())
+    }
+
+    // FWIW: The code in this method and [compaction.rs] is completely AI generated. I did not feel like implementing
+    // streaming merge sort across files on the disk.
+    fn compact(&mut self) -> io::Result<()> {
+        if self.sstables.len() < 2 {
+            return Ok(());
+        }
+
+        // Create compacted SSTable filename
+        let compacted_path = format!("{}/sstable_{:08}.db", self.path, self.next_sequence);
+
+        // Perform streaming compaction
+        compaction::compact_sstables(&self.sstables, &compacted_path)?;
+
+        // Delete old SSTables
+        for sstable_path in &self.sstables {
+            std::fs::remove_file(sstable_path)?;
+        }
+
+        // Replace sstables list with just the compacted one
+        self.sstables.clear();
+        self.sstables.push(compacted_path);
+        self.next_sequence += 1;
+
+        println!("  [COMPACTION] Now have {} SSTable(s)", self.sstables.len());
+
         Ok(())
     }
 }
 
 fn main() -> io::Result<()> {
-    let mut store = KVStore::new("data")?;
-
-    println!("=== Testing flush functionality ===");
-    println!("Adding 15 keys to trigger flush at 10...\n");
-
-    // Add keys to trigger flush
-    for i in 0..15 {
-        let key = format!("key{:02}", i);
-        let value = format!("value{}", i);
-        println!("Setting {}={}", key, value);
-        store.set(&key, &value)?;
-    }
-
-    println!("\n=== Checking SSTable files ===");
-    println!("Number of SSTables: {}", store.sstables.len());
-    for (i, sstable) in store.sstables.iter().enumerate() {
-        println!("  SSTable {}: {}", i, sstable);
-    }
-
-    println!("\n=== Testing reads ===");
-    // Test reading from memtable (keys 10-14)
-    println!("Reading key10 (in memtable): {:?}", store.get("key10")?);
-    println!("Reading key14 (in memtable): {:?}", store.get("key14")?);
-
-    // Test reading from SSTable (keys 0-9)
-    println!("Reading key00 (in SSTable): {:?}", store.get("key00")?);
-    println!("Reading key05 (in SSTable): {:?}", store.get("key05")?);
-    println!("Reading key09 (in SSTable): {:?}", store.get("key09")?);
-
-    // Test nonexistent key
-    println!("Reading nonexistent (should be None): {:?}", store.get("nonexistent")?);
-
-    println!("\n=== Testing updates ===");
-    store.set("key00", "updated_value")?;
-    println!("Updated key00, reading: {:?}", store.get("key00")?);
+    LSMTreeKVStore::new("data")?;
 
     Ok(())
 }
